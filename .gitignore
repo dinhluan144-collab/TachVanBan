@@ -1,0 +1,9 @@
+python/
+tessdata/
+__pycache__/
+_moi/
+ban_cu/
+dang_chay/
+*.exe
+*.log
+KHAI_BAO_CLICKSCAN.txt

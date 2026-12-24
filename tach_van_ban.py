@@ -28,6 +28,7 @@ TESSDATA = "tessdata"   # tương đối so với GOC: Tesseract không mở đ�
 DPI = 300
 VUNG_DAU_TRANG = 0.40   # chỉ tìm quốc hiệu trong 40% phía trên của trang
 DO_GIONG = 0.80         # OCR được phép sai khoảng 20% ký tự
+DAI_TIEU_DE = 110       # số ký tự tối đa của phần tiêu đề trong tên file
 TI_LE_DAU_DO = 0.0015   # tỉ lệ điểm ảnh đỏ tối thiểu để coi là có con dấu
 
 QUOC_HIEU = "CONGHOAXAHOICHUNGHIAVIETNAM"
@@ -43,7 +44,8 @@ LOAI = ["QUYẾT ĐỊNH", "NGHỊ QUYẾT", "NGHỊ ĐỊNH", "THÔNG TƯ", "TH
         "GIẤY PHÉP", "GIẤY KHAI SINH", "ĐƠN", "TỜ KHAI", "CÔNG VĂN", "CHỈ THỊ",
         "HƯỚNG DẪN", "SƠ YẾU LÝ LỊCH", "BẢN CAM KẾT", "VĂN BẢN", "PHIẾU",
         "CÁO TRẠNG", "BẢN ÁN", "LỆNH", "KẾT LUẬN ĐIỀU TRA", "YÊU CẦU", "KIẾN NGHỊ",
-        "KHÁNG NGHỊ"]
+        "KHÁNG NGHỊ", "TRÍCH LỤC", "DANH SÁCH", "LÝ LỊCH", "GIẤY", "BẢN NHẬN XÉT", "BẢN TỰ KHAI",
+        "BẢN KIỂM ĐIỂM", "BẢN KẾT LUẬN"]
 TU_THUONG_GAP = set("CUA VA NGAY THANG NAM CAC THEO VIEC CHO DUOC TRONG SO KHONG "
                     "DIEU CONG VIET THUC HIEN CHINH QUY DINH TAI NGUOI VOI LA CO".split())
 
@@ -150,19 +152,78 @@ def co_khoi_ky(dong):
 _SO_NGAY = r"([\dIl|\]!O]{1,2})"          # số 1 in nghiêng hay bị đọc thành I, l, ], |
 NGAY = re.compile(r"ngay\s*" + _SO_NGAY + r"\W*thang\s*" + _SO_NGAY
                   + r"\W*nam\s*((?:19|20)\d\d)\W*$", re.I)
-SO = re.compile(r"^\W{0,3}S[oO]\s*[:.;]?\s*(\d+)\s*[/-]?\s*((?:\d{4}\s*/\s*)?[A-Z][A-Za-z0-9]*"
-                r"(?:\s*[-/.]\s*[A-Za-z0-9]+)*)")
+SO = re.compile(r"^\W{0,3}(Ban\s*an|Quyet\s*dinh|Cao\s*trang)?\s*S[oO]\s*[:.;]?\s*(\d+)\s*[/-]?\s*"
+                r"((?:\d{4}\s*/\s*)?[A-Z][A-Za-z0-9]*(?:\s*[-/.]\s*[A-Za-z0-9]+)*)(.*)", re.I)
+NGAY_SO = re.compile(r"^\W*ngay\W*(\d{1,2})\s*[-/.]\s*(\d{1,2})\s*[-/.]\s*((?:19|20)\d\d)\W*$", re.I)
+HET_TIEU_DE = re.compile(
+    r"\W*(Can cu|Theo |Xet |Kinh gui|Hom nay|Hoi |Vao |Toi |Chung toi|Thuc hien |Dieu \d|Ngay |Ho (va )?ten|"
+    r"So\W|Doi voi:|Nhan danh|\d+\s*[.)]|[IVX]+\s*\.|Chanh an|Vien truong|Vien kiem sat|Toa an|Tham phan|Hoi dong|"
+    r"Chu tich|Uy ban|Thu truong|Giam doc|Co quan|Truong |Pho |Cong hoa|Doc lap)", re.I)
+
+# --- Tách các chữ bị OCR viết dính ("vềviệc" -> "về việc")
+_VAN = ("a ă â e ê i o ô ơ u ư y ai ao au ay âu ây eo êu ia iê iêu iu oa oă oai oao oay oe oeo oi ôi ơi ua uâ "
+        "uây uê ui uô uôi uơ uy uya uyê uyu ưa ưi ươ ươi ươu ưu yê yêu").split()
+_TIENG = re.compile(r"(?:ngh|ng|nh|ch|gh|gi|kh|ph|qu|th|tr|[bcdđghklmnprstvx])?"
+                    r"(?:" + "|".join(sorted(_VAN, key=len, reverse=True)) + r")(?:ch|ng|nh|[cmnpt])?")
+_DAU_THANH = "\u0300\u0301\u0303\u0309\u0323"
 
 
-def tim_so(dong):
+def _mot_tieng(t):
+    d = unicodedata.normalize("NFD", t)
+    khong_thanh = unicodedata.normalize("NFC", "".join(c for c in d if c not in _DAU_THANH))
+    return sum(c in _DAU_THANH for c in d) <= 1 and bool(_TIENG.fullmatch(khong_thanh))
+
+
+def tach_dinh(tu):
+    """Chỉ tách khi cả từ chia hết được thành các tiếng Việt hợp lệ."""
+    t = unicodedata.normalize("NFC", tu)
+    m = re.fullmatch(r"(\W*)(\w+)(\W*)", t)
+    if not m or not any(ord(c) > 127 for c in t) or _mot_tieng(m[2].lower()):
+        return tu
+    chu, thap = m[2], m[2].lower()
+    tot = {0: (0, [])}
+    for k in range(1, len(chu) + 1):
+        for i in range(max(0, k - 7), k):
+            if i in tot and _mot_tieng(thap[i:k]):
+                # OCR chỉ hay dính sau chữ có dấu, nên ưu tiên ngắt ở đó
+                gia = tot[i][0] + 2 + (k < len(chu) and ord(chu[k - 1]) < 128)
+                if k not in tot or gia < tot[k][0]:
+                    tot[k] = (gia, tot[i][1] + [chu[i:k]])
+    return m[1] + " ".join(tot[len(chu)][1]) + m[3] if len(chu) in tot else tu
+
+
+def sach_dong(s):
+    return " ".join(tach_dinh(t) for t in s.split())
+
+
+def _hoa(s):
+    chu = [c for c in s if c.isalpha()]
+    return bool(chu) and sum(c.isupper() for c in chu) >= 0.8 * len(chu)
+
+
+def noi_tieu_de(cac_dong):
+    """["QUYẾT ĐỊNH", "Thi hành án phạt tù"] -> "Quyết định thi hành án phạt tù"."""
+    ra = []
+    for s in cac_dong:
+        s = re.sub(r"^[\W_]+|[\W_]+$", "", sach_dong(s))
+        if s:
+            ra.append(s.lower() if _hoa(s) else s[0].lower() + s[1:])
+    t = " ".join(ra)
+    return t[:1].upper() + t[1:]
+
+
+def tim_so(dong, ca_dong=False):
+    """(số, có phải dòng "Bản án số" không). ca_dong: sau số không được còn chữ (tránh câu văn)."""
     m = SO.match(bo_dau(dong).replace("–", "-"))
-    return re.sub(r"\s", "", f"{m[1]}/{m[2]}") if m else ""
+    if not m or ((ca_dong or m[1]) and not re.fullmatch(r"\W*\w{0,3}\W*|\W*ngay[\W\d]*", m[4], re.I)):
+        return "", False
+    return re.sub(r"\s", "", f"{m[2]}/{m[3]}"), bool(m[1]) and m[1].lower().startswith("ban")
 
 
 def tim_ngay(dong):
     """Ngày ở CUỐI dòng ("..., ngày 3 tháng 11 năm 2026"), để không lấy nhầm ngày trong câu văn.
     Trả về (ngày, có phải đoán chữ số không)."""
-    m = NGAY.search(dong)
+    m = NGAY.search(dong) or NGAY_SO.match(dong)
     if m:
         ng, th = (x.translate(str.maketrans("IiLl|]!Oo", "111111100")) for x in m.group(1, 2))
         try:
@@ -172,34 +233,76 @@ def tim_ngay(dong):
     return "", False
 
 
-def tim_ten(dong):
-    """(loại, số, ngày đầu trang, ngày ở khối ký cuối trang) để đặt tên file."""
-    loai = so = ngay = ngay_ky = ""
+def tim_loai(s):
+    if not _hoa(s):
+        return ""
+    k = " ".join(re.findall(r"[A-Z]+", bo_dau(s).upper()))
+    for l in sorted(LOAI, key=len, reverse=True):
+        l0 = bo_dau(l)
+        # OCR hay dính chữ ("TỜTRÌNH") nên với tên nhiều chữ thì bỏ qua khoảng trắng
+        if (k + " ").startswith(l0 + " ") or (
+                " " in l0 and k.replace(" ", "").startswith(l0.replace(" ", ""))):
+            return l
+    return ""
+
+
+def doc_tieu_de(dong, tu, k):
+    """Dòng loại văn bản (thứ k) và các dòng trích yếu canh giữa ngay bên dưới."""
+    def bien(y):
+        x = [w for w in tu if abs((w[1] + w[3]) / 2 - y) < 0.006]
+        return (min(w[0] for w in x), max(w[2] for w in x)) if x else (0, 1)
+    rong = sorted(b - a for a, b in (bien(y) for y, _ in dong))
+    rong = rong[int(len(rong) * 0.8)]                   # bề rộng của dòng nội dung bình thường
+    ra, (y0, dau) = [dong[k][1]], dong[k]
+    giua = sum(bien(y0)) / 2
+    for y, s in dong[k + 1:k + 6]:
+        if not any(c.isalpha() for c in s):
+            continue                                    # nét gạch dưới tiêu đề
+        a, b = bien(y)
+        if (y - y0 > 0.036 or HET_TIEU_DE.match(bo_dau(sach_dong(s)))
+                or abs((a + b) / 2 - giua) > 0.05 or b - a > 0.95 * rong):
+            break
+        ra.append(s)
+        y0 = y
+    return noi_tieu_de(ra)
+
+
+def tim_ten(dong, tu):
+    """(loại, tiêu đề, số, ngày đầu trang, ngày ở khối ký cuối trang) để đặt tên file."""
+    loai = tieu_de = so = ngay = ngay_ky = ""
     kinh_gui = ve_viec = False
-    for y, s in dong:
+    for k, (y, s) in enumerate(dong):
         t = bo_dau(s).replace("–", "-")
         if y <= 0.4:
             ngay = ngay or tim_ngay(t)[0]
-            so = so or tim_so(s)
+            so = so or (y <= 0.25 and tim_so(s)[0]) or ""
         elif re.match(r"\W*[^,]{2,40},\s*ngay", t, re.I):
             ngay_ky = tim_ngay(t)[0] or ngay_ky
         if y > 0.6:
             continue
         ve_viec = ve_viec or bool(re.match(r"\W*V\s*/\s*v\b", t, re.I))
         kinh_gui = kinh_gui or bool(re.match(r"\W*Kinh\s*gui", t, re.I))
-        chu = [c for c in s if c.isalpha()]
-        if not loai and chu and sum(c.isupper() for c in chu) >= 0.8 * len(chu):
-            k = " ".join(re.findall(r"[A-Z]+", t.upper()))
-            for l in sorted(LOAI, key=len, reverse=True):
-                l0 = bo_dau(l)
-                # OCR hay dính chữ ("TỜTRÌNH") nên với tên nhiều chữ thì bỏ qua khoảng trắng
-                if (k + " ").startswith(l0 + " ") or (
-                        " " in l0 and k.replace(" ", "").startswith(l0.replace(" ", ""))):
-                    loai = l
-                    break
+        if not loai:
+            loai = tim_loai(s)
+            if loai:
+                tieu_de = doc_tieu_de(dong, tu, k)
     if not loai and (ve_viec or (kinh_gui and so)):
-        loai = "CÔNG VĂN"
-    return loai, so, ngay, ngay_ky
+        loai, tieu_de = "CÔNG VĂN", "Công văn"
+    return loai, tieu_de, so, ngay, ngay_ky
+
+
+def trich_yeu_cong_van(trai):
+    """Các dòng "V/v ..." ở cột trái, tới trước "Kính gửi"."""
+    for k, s in enumerate(trai):
+        m = re.match(r"\W*V\s*/\s*v\W*(.*)", s, re.I)
+        if m:
+            ra = [m[1]]
+            for x in trai[k + 1:k + 5]:
+                if HET_TIEU_DE.match(bo_dau(sach_dong(x))):
+                    break
+                ra.append(x)
+            return " về việc " + noi_tieu_de(ra).lower() if m[1] else ""
+    return ""
 
 
 def khoi_dong():
@@ -221,7 +324,7 @@ def _xet_trang(viec):
         page = doc[i]
         muc, do = do_mau(page)
         kq = dict(trang=i + 1, trong=muc < 0.0008, dau_do=do >= TI_LE_DAU_DO,
-                  bat_dau="", ky=False, nguoc=False, loai="", so="", ngay="", ngay_ky="", chua_chac=[], kho_doc=False, nghieng=0.0, tu=[])
+                  bat_dau="", ky=False, nguoc=False, loai="", tieu_de="", so="", ngay="", ngay_ky="", chua_chac=[], kho_doc=False, nghieng=0.0, tu=[])
         if not kq["trong"]:
             kq["nghieng"] = do_nghieng(page)
         if rong_anh:
@@ -244,12 +347,17 @@ def _xet_trang(viec):
     elif any(co_cum(s, DANG, True) for y, s in dong if y <= 0.2):
         kq["bat_dau"] = "Đảng Cộng sản Việt Nam"
     kq["ky"] = co_khoi_ky(dong)
-    kq["loai"], kq["so"], kq["ngay"], kq["ngay_ky"] = tim_ten(dong)
+    kq["loai"], kq["tieu_de"], kq["so"], kq["ngay"], kq["ngay_ky"] = tim_ten(dong, kq["tu"])
     if kq["bat_dau"]:
         with pymupdf.open(duong_dan) as doc:
             trai, phai = ocr_dau_trang(doc[i], 180 if kq["nguoc"] else 0, kq["nghieng"])
-        so2 = next(filter(None, map(tim_so, trai)), "")
-        phai = [bo_dau(x) for x in phai]          # dòng ngày có thể bị ngắt đôi trước chữ "năm"
+        so2, ban_an = next((x for x in (tim_so(d, True) for d in trai) if x[0]), ("", False))
+        if ban_an:                                # mẫu của Tòa chỉ ghi "Bản án số: ..." ở góc trái
+            kq["loai"], kq["tieu_de"] = "BẢN ÁN", "Bản án"
+        elif kq["loai"] == "CÔNG VĂN":
+            kq["tieu_de"] = "Công văn" + trich_yeu_cong_van(trai)
+        # Tòa ghi ngày bản án ngay dưới số, ở cột trái
+        phai = [bo_dau(x) for x in (trai + phai if ban_an else phai)]          # dòng ngày có thể bị ngắt đôi trước chữ "năm"
         ngay2, doan = next((x for a, b in zip(phai, phai[1:] + [""])
                             for x in (tim_ngay(a), tim_ngay(a + " " + b)) if x[0]), ("", False))
         if so2 and kq["so"] not in ("", so2):
@@ -291,11 +399,7 @@ def canh_bao(nhom):
 
 
 def mo_ta(nhom):
-    return (nhom[0]["loai"] or "VĂN BẢN") + (f" số {nhom[0]['so']}" if nhom[0]["so"] else "")
-
-
-def ten_sach(s):
-    return re.sub(r'[\\/:*?"<>|\s]+', "-", s).strip("-.")[:60]
+    return (nhom[0]["tieu_de"] or "Văn bản") + (f" số {nhom[0]['so']}" if nhom[0]["so"] else "")
 
 
 def duong_dan_dai(p):
@@ -312,16 +416,25 @@ def ngay_van_ban(nhom):
 
 
 def ten_mac_dinh(stt, nhom):
-    """001_2026-11-03_Quyet-dinh_123-QD-VKS (không dấu; phần nào không đọc được thì bỏ)."""
-    loai = bo_dau(nhom[0]["loai"] or "VĂN BẢN").capitalize()
-    phan = [f"{stt:03d}", ngay_van_ban(nhom), loai, nhom[0]["so"]]
-    return "_".join(ten_sach(p) for p in phan if p)
+    """001_Quyet_dinh_thi_hanh_an_phat_tu_so_12-2026-QD-CA_ngay_03-11-2026 (phần nào không đọc được thì bỏ)."""
+    ten = re.sub(r"[^A-Za-z0-9]+", "_", bo_dau(nhom[0]["tieu_de"] or "Văn bản")).strip("_")
+    if len(ten) > DAI_TIEU_DE:                  # đường dẫn quá dài thì nhiều phần mềm không mở được
+        ten = ten[:DAI_TIEU_DE + 1].rsplit("_", 1)[0]
+    phan = [f"{stt:03d}", ten]
+    if nhom[0]["so"]:
+        phan.append("so_" + re.sub(r"[^A-Za-z0-9]+", "-", nhom[0]["so"]).strip("-"))
+    ngay = ngay_van_ban(nhom)
+    if ngay:
+        phan.append("ngay_" + "-".join(reversed(ngay.split("-"))))
+    return "_".join(phan)
 
 
 def con_thieu(nhom):
     """Những phần của tên file mà máy không đọc được."""
-    return [ten for ten, co in (("ngày", ngay_van_ban(nhom)), ("loại", nhom[0]["loai"]),
-                                ("số văn bản", nhom[0]["so"])) if not co]
+    t = nhom[0]
+    cut = t["loai"] in ("QUYẾT ĐỊNH", "THÔNG BÁO") and len(t["tieu_de"]) <= len(t["loai"])
+    return [ten for ten, co in (("tiêu đề", t["tieu_de"]), ("nội dung tiêu đề", not cut),
+                                ("số văn bản", t["so"]), ("ngày", ngay_van_ban(nhom))) if not co]
 
 
 def nhan_dien(pdf, rong_anh, bao):
